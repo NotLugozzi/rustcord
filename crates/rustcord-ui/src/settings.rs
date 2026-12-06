@@ -9,6 +9,7 @@ pub struct Settings {
     pub camera_device: Option<String>,
     pub mic_gain: Option<f32>,
     pub denoise: bool,
+    pub echo_cancel: Option<bool>,
     pub user_volumes: std::collections::HashMap<String, f32>,
     pub keybinds: std::collections::HashMap<String, String>,
     pub clock_24h: Option<bool>,

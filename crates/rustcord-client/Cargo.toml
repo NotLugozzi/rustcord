@@ -31,6 +31,12 @@ str0m = "0.24.1"
 cpal = { version = "0.18", features = ["pulseaudio"] }
 audiopus = "0.3.0-rc.0"
 nnnoiseless = "0.5"
+aec3 = "0.5"
+symphonia = { version = "0.5", default-features = false, features = ["mp3", "ogg", "vorbis"] }
+deep_filter = { git = "https://github.com/Rikorose/DeepFilterNet", rev = "d375b2d", default-features = false, features = ["tract", "default-model"], optional = true }
+ndarray = { version = "0.15", optional = true }
+tract-core = { version = "=0.21.4", optional = true }
+tract-onnx = { version = "=0.21.4", optional = true }
 rtrb = "0.3"
 rsa = { version = "0.9", features = ["sha2"] }
 sysinfo = { version = "0.37", default-features = false, features = ["system", "user"] }
@@ -52,6 +58,7 @@ flexaudio-os-linux = { version = "0.3.1", optional = true }
 screencapturekit = { version = "11", optional = true }
 
 [features]
+deepfilter = ["dep:deep_filter", "dep:ndarray", "dep:tract-core", "dep:tract-onnx"]
 screenshare = ["dep:screencapturekit", "dep:ashpd", "dep:pipewire", "dep:libspa-sys", "dep:ffmpeg-next", "dep:flexaudio-core", "dep:flexaudio-os-linux"]
 
 [dev-dependencies]

@@ -118,6 +118,7 @@ fn main() {
         frequently_used: app_state::FrequentlyUsed::load(),
         mic_gain: saved_settings.mic_gain.unwrap_or(1.0),
         denoise: saved_settings.denoise,
+        echo_cancel: saved_settings.echo_cancel.unwrap_or(true),
         share_system_audio: true,
         screen_share_max_height: 1080,
         screen_share_fps: 30,
@@ -143,6 +144,7 @@ fn main() {
         update_channel: updates::Channel::from_key(saved_settings.update_channel.as_deref().unwrap_or_default()),
         ..Default::default()
     };
+    rustcord_client::voice_audio::ECHO_CANCEL.store(state.echo_cancel, std::sync::atomic::Ordering::Relaxed);
     presence::set_game_sharing(state.share_game);
     rustcord_client::sounds::set_volume(state.sound_volume);
     rustcord_client::sounds::set_output_device(state.selected_output_device.clone());
@@ -432,6 +434,9 @@ pub fn drain_backend_events(
             BackendEvent::Gateway(GatewayEvent::MessageDeleteBulk { channel_id, ids }) => {
                 state.delete_messages(&channel_id, &ids);
             }
+            BackendEvent::Gateway(GatewayEvent::PassiveUpdate { guild_id, channels, voice_states, removed_voice_users, members, complete }) => {
+                state.apply_passive_update(&guild_id, channels, voice_states, removed_voice_users, members, complete);
+            }
             BackendEvent::Gateway(GatewayEvent::GuildMemberUpsert { guild_id, member }) => {
                 state.upsert_guild_member(&guild_id, member);
             }
@@ -534,6 +539,30 @@ pub fn drain_backend_events(
             BackendEvent::Gateway(GatewayEvent::ReactionRemoveAll { channel_id, message_id }) => {
                 state.clear_reactions(&channel_id, &message_id);
             }
+            BackendEvent::Gateway(GatewayEvent::ReactionRemoveEmoji { channel_id, message_id, emoji }) => {
+                state.clear_reaction_emoji(&channel_id, &message_id, &emoji);
+            }
+            BackendEvent::Gateway(GatewayEvent::ChannelRecipient { channel_id, user, added }) => {
+                if let Some(dm) = state.dm_channels.iter_mut().find(|c| c.id == channel_id) {
+                    dm.recipients.retain(|u| u.id != user.id);
+                    if added {
+                        dm.recipients.push(user.clone());
+                    }
+                }
+                state.known_users.insert(user.id.clone(), user);
+            }
+            BackendEvent::Gateway(GatewayEvent::SoundboardPlayed { channel_id, sound_id, volume, .. }) => {
+                if !state.self_deafened && state.connected_voice_channel.as_ref().is_some_and(|(_, c)| *c == channel_id) {
+                    let _ = cmd_tx.send(UiCommand::PlaySoundboardSound { sound_id, volume });
+                }
+            }
+            BackendEvent::SoundboardSounds(sounds) => state.soundboard_sounds = sounds,
+            BackendEvent::Gateway(GatewayEvent::UserUpdate(user)) => {
+                if state.current_user.as_ref().is_some_and(|me| me.id == user.id) {
+                    state.known_users.insert(user.id.clone(), user.clone());
+                    state.current_user = Some(user);
+                }
+            }
             BackendEvent::Gateway(GatewayEvent::VoiceStateUpdate(voice_state)) => {
                 for sound in state.voice_state_sounds(&voice_state) {
                     rustcord_client::sounds::play(sound);
@@ -613,6 +642,20 @@ pub fn drain_backend_events(
                 let channel_id = raw["channel_id"].as_str().unwrap_or_default().to_string();
                 let me = state.current_user.as_ref().map(|u| u.id.clone()).unwrap_or_default();
                 let ringing_me = raw["ringing"].as_array().is_some_and(|r| r.iter().any(|id| id.as_str() == Some(me.as_str())));
+                if op_name == "CALL_DELETE" {
+                    state.voice_channel_states.remove(&channel_id);
+                }
+                if op_name == "CALL_CREATE" || op_name == "CALL_UPDATE" {
+                    for mut vs in raw["voice_states"].as_array().cloned().unwrap_or_default() {
+                        if vs["channel_id"].is_null() {
+                            vs["channel_id"] = channel_id.clone().into();
+                        }
+                        match serde_json::from_value(vs) {
+                            Ok(vs) => state.apply_voice_state(vs),
+                            Err(e) => tracing::warn!("bad call voice state: {e}"),
+                        }
+                    }
+                }
                 match op_name.as_str() {
                     "CALL_CREATE" | "CALL_UPDATE" if ringing_me => {
                         if !state.incoming_calls.contains(&channel_id) {

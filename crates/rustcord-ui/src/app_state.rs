@@ -585,9 +585,11 @@ pub struct AppState {
     pub loading_older_messages: bool,
     pub mic_gain: f32,
     pub denoise: bool,
+    pub echo_cancel: bool,
     pub user_volumes: HashMap<String, f32>,
     pub reached_start: std::collections::HashSet<String>,
     pub incoming_calls: Vec<String>,
+    pub soundboard_sounds: Vec<rustcord_client::models::SoundboardSound>,
     pub ringing: bool,
     pub pending_attachments: HashMap<String, Vec<PendingAttachment>>,
     pub poll_views: HashMap<String, PollView>,
@@ -1964,6 +1966,43 @@ impl AppState {
         }
     }
 
+    pub fn apply_passive_update(
+        &mut self,
+        guild_id: &str,
+        channels: Vec<(String, String)>,
+        voice_states: Vec<rustcord_client::models::VoiceState>,
+        removed_voice_users: Vec<String>,
+        members: Vec<rustcord_client::models::GuildMember>,
+        complete: bool,
+    ) {
+        if let Some(guild_channels) = self.guild_channels.get_mut(guild_id) {
+            for (channel_id, last_message_id) in channels {
+                if let Some(channel) = guild_channels.iter_mut().find(|c| c.id == channel_id) {
+                    if channel.last_message_id.as_deref().is_none_or(|old| snowflake_value(&last_message_id) > snowflake_value(old)) {
+                        channel.last_message_id = Some(last_message_id);
+                    }
+                }
+            }
+        }
+        if let Some(states) = self.voice_channel_states.get_mut(guild_id) {
+            states.retain(|s| !removed_voice_users.contains(&s.user_id) && (!complete || voice_states.iter().any(|v| v.user_id == s.user_id)));
+        }
+        for voice_state in voice_states {
+            self.apply_voice_state(voice_state);
+        }
+        for member in members {
+            self.known_users.insert(member.user.id.clone(), member.user.clone());
+            self.upsert_guild_member(guild_id, member);
+        }
+    }
+
+    pub fn clear_reaction_emoji(&mut self, channel_id: &str, message_id: &str, emoji: &rustcord_client::models::ReactionEmoji) {
+        self.message_rows.remove(channel_id);
+        if let Some(msg) = self.messages.get_mut(channel_id).and_then(|l| l.iter_mut().find(|m| m.id == message_id)) {
+            std::sync::Arc::make_mut(msg).reactions.retain(|r| r.emoji.key() != emoji.key());
+        }
+    }
+
     pub fn switcher_entries(&self) -> Vec<crate::switcher::Entry> {
         use crate::switcher::{Entry, Target};
         use rustcord_client::models::ChannelType;
@@ -3167,6 +3206,7 @@ impl AppState {
         crate::settings::Settings {
             mic_gain: Some(self.mic_gain),
             denoise: self.denoise,
+            echo_cancel: Some(self.echo_cancel),
             user_volumes: self.user_volumes.clone(),
             keybinds: self.keybinds.to_map(),
             clock_24h: self.clock_24h,

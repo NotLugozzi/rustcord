@@ -6,10 +6,11 @@ pub enum Action {
     ToggleDeafen,
     FocusCompose,
     LeaveVoiceChannel,
+    PushToTalk,
 }
 
 impl Action {
-    pub const ALL: [Action; 4] = [Action::ToggleMute, Action::ToggleDeafen, Action::FocusCompose, Action::LeaveVoiceChannel];
+    pub const ALL: [Action; 5] = [Action::ToggleMute, Action::ToggleDeafen, Action::FocusCompose, Action::LeaveVoiceChannel, Action::PushToTalk];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -17,6 +18,7 @@ impl Action {
             Action::ToggleDeafen => "Toggle Deafen",
             Action::FocusCompose => "Focus Message Box",
             Action::LeaveVoiceChannel => "Leave Voice Channel",
+            Action::PushToTalk => "Push to Talk",
         }
     }
 
@@ -26,6 +28,7 @@ impl Action {
             Action::ToggleDeafen => "toggle_deafen",
             Action::FocusCompose => "focus_compose",
             Action::LeaveVoiceChannel => "leave_voice_channel",
+            Action::PushToTalk => "push_to_talk",
         }
     }
 }

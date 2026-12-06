@@ -155,6 +155,7 @@ enum Command {
     Ring(bool),
     Device(Option<String>),
     Volume(f32),
+    Clip(Arc<[f32]>),
 }
 
 #[derive(Default)]
@@ -271,6 +272,14 @@ fn run(rx: mpsc::Receiver<Command>) {
                     output = None;
                 }
             }
+            Some(Command::Clip(samples)) => {
+                if let Ok(mut mixer) = mixer.lock() {
+                    if mixer.voices.len() >= MAX_VOICES {
+                        mixer.voices.remove(0);
+                    }
+                    mixer.voices.push((samples, 0));
+                }
+            }
             Some(Command::Volume(gain)) => {
                 if let Ok(mut mixer) = mixer.lock() {
                     mixer.gain = gain;
@@ -319,6 +328,57 @@ pub fn play(sound: Sound) {
     send(Command::Play(sound));
 }
 
+pub fn play_clip(samples: Arc<[f32]>) {
+    send(Command::Clip(samples));
+}
+
+pub fn decode_clip(bytes: Vec<u8>, volume: f32) -> Result<Arc<[f32]>, String> {
+    use symphonia::core::{audio::SampleBuffer, codecs::DecoderOptions, formats::FormatOptions, io::MediaSourceStream, meta::MetadataOptions, probe::Hint};
+    const LONGEST_SECONDS: usize = 6;
+    if bytes.starts_with(b"OggS") {
+        if let Ok(pcm) = crate::voice_message::decode_ogg(&bytes) {
+            return Ok(pcm.iter().take(RATE as usize * LONGEST_SECONDS).map(|&s| s as f32 / 32768.0 * volume).collect());
+        }
+    }
+    let stream = MediaSourceStream::new(Box::new(std::io::Cursor::new(bytes)), Default::default());
+    let mut format = symphonia::default::get_probe()
+        .format(&Hint::new(), stream, &FormatOptions::default(), &MetadataOptions::default())
+        .map_err(|e| e.to_string())?
+        .format;
+    let track = format.default_track().ok_or("no audio track")?;
+    let track_id = track.id;
+    let mut decoder = symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default()).map_err(|e| e.to_string())?;
+    let mut rate = track.codec_params.sample_rate.unwrap_or(SAMPLE_RATE);
+    let mut mono = Vec::new();
+    while let Ok(packet) = format.next_packet() {
+        if packet.track_id() != track_id {
+            continue;
+        }
+        let Ok(decoded) = decoder.decode(&packet) else { continue };
+        rate = decoded.spec().rate;
+        let channels = decoded.spec().channels.count().max(1);
+        let mut buffer = SampleBuffer::<f32>::new(decoded.capacity() as u64, *decoded.spec());
+        buffer.copy_interleaved_ref(decoded);
+        mono.extend(buffer.samples().chunks_exact(channels).map(|frame| frame.iter().sum::<f32>() / channels as f32));
+        if mono.len() > rate as usize * LONGEST_SECONDS {
+            break;
+        }
+    }
+    if mono.is_empty() {
+        return Err("no audio decoded".into());
+    }
+    let step = rate as f64 / RATE as f64;
+    let length = ((mono.len() as f64 / step) as usize).min(RATE as usize * LONGEST_SECONDS);
+    Ok((0..length)
+        .map(|i| {
+            let position = i as f64 * step;
+            let index = position as usize;
+            let next = mono.get(index + 1).copied().unwrap_or(mono[index]);
+            (mono[index] + (next - mono[index]) * position.fract() as f32) * volume
+        })
+        .collect())
+}
+
 pub fn set_ringing(on: bool) {
     send(Command::Ring(on));
 }
@@ -333,6 +393,18 @@ pub fn set_volume(slider: f32) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn soundboard_clip_decodes_ogg_opus_at_volume() {
+        let tone: Vec<i16> = (0..48_000).map(|i| ((i as f32 * 440.0 * TAU / RATE).sin() * 16_000.0) as i16).collect();
+        let ogg = crate::voice_message::encode_ogg(&tone).unwrap();
+        let clip = decode_clip(ogg, 0.5).unwrap();
+        assert!((clip.len() as i64 - 48_000).abs() < 1_000, "{}", clip.len());
+        let peak = clip.iter().fold(0f32, |m, s| m.max(s.abs()));
+        assert!((0.2..0.3).contains(&peak), "{peak}");
+        assert!(decode_clip(b"not audio".to_vec(), 1.0).is_err());
+    }
+
+
     use super::*;
 
     #[test]

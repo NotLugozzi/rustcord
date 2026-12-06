@@ -251,6 +251,26 @@ impl RestClient {
         self.get("/users/@me/guilds").await
     }
 
+    pub async fn default_soundboard_sounds(&self) -> Result<Vec<crate::models::SoundboardSound>, ClientError> {
+        self.get("/soundboard-default-sounds").await
+    }
+
+    pub async fn guild_soundboard_sounds(&self, guild_id: &str) -> Result<Vec<crate::models::SoundboardSound>, ClientError> {
+        #[derive(serde::Deserialize)]
+        struct Items {
+            items: Vec<crate::models::SoundboardSound>,
+        }
+        Ok(self.get::<Items>(&format!("/guilds/{guild_id}/soundboard-sounds")).await?.items)
+    }
+
+    pub async fn send_soundboard_sound(&self, channel_id: &str, sound: &crate::models::SoundboardSound) -> Result<(), ClientError> {
+        let mut body = serde_json::json!({ "sound_id": sound.sound_id, "emoji_id": sound.emoji_id, "emoji_name": sound.emoji_name });
+        if let Some(guild_id) = sound.guild_id.as_deref().filter(|g| *g != "0") {
+            body["source_guild_id"] = guild_id.into();
+        }
+        self.send_empty(|| self.http.post(format!("{API_BASE}/channels/{channel_id}/send-soundboard-sound")).json(&body)).await
+    }
+
     pub async fn dm_channels(&self) -> Result<Vec<Channel>, ClientError> {
         self.get("/users/@me/channels").await
     }

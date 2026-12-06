@@ -8,7 +8,8 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
-const GATEWAY_URL: &str = "wss://gateway.discord.gg/?v=10&encoding=json";
+const GATEWAY_QUERY: &str = "/?v=10&encoding=json&compress=zlib-stream";
+const GATEWAY_URL: &str = "wss://gateway.discord.gg/?v=10&encoding=json&compress=zlib-stream";
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone)]
@@ -28,6 +29,11 @@ pub enum GatewayEvent {
     ReactionAdd { channel_id: String, message_id: String, user_id: String, emoji: ReactionEmoji },
     ReactionRemove { channel_id: String, message_id: String, user_id: String, emoji: ReactionEmoji },
     ReactionRemoveAll { channel_id: String, message_id: String },
+    ReactionRemoveEmoji { channel_id: String, message_id: String, emoji: ReactionEmoji },
+    ChannelRecipient { channel_id: String, user: User, added: bool },
+    UserUpdate(User),
+    SoundboardPlayed { channel_id: String, user_id: String, sound_id: String, volume: f32 },
+    PassiveUpdate { guild_id: String, channels: Vec<(String, String)>, voice_states: Vec<VoiceState>, removed_voice_users: Vec<String>, members: Vec<GuildMember>, complete: bool },
     VoiceStateUpdate(VoiceState),
     VoiceServerUpdate { token: String, guild_id: String, endpoint: Option<String> },
     StreamCreate { stream_key: String, rtc_server_id: String, rtc_channel_id: String },
@@ -98,7 +104,7 @@ struct Identify<'a> {
     capabilities: u64,
 }
 
-const CAPABILITY_PRIORITIZED_READY_PAYLOAD: u64 = 1 << 5;
+const CAPABILITIES: u64 = (1 << 12) | (1 << 13) | (1 << 14);
 
 
 #[derive(Serialize)]
@@ -252,7 +258,18 @@ impl Gateway {
             crate::devtools::record_ws_message(crate::devtools::SocketKind::Gateway, crate::devtools::Direction::Outgoing, &message);
             futures_util::future::ready(Ok::<_, tokio_tungstenite::tungstenite::Error>(message))
         });
-        let mut read = read.inspect(|frame| {
+        let mut zlib = ZlibStream::default();
+        let mut read = read
+            .filter_map(move |frame| {
+                futures_util::future::ready(match frame {
+                    Ok(WsMessage::Binary(chunk)) => match zlib.push(&chunk) {
+                        Ok(text) => text.map(|t| Ok(WsMessage::Text(t))),
+                        Err(e) => Some(Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e).into())),
+                    },
+                    other => Some(other),
+                })
+            })
+            .inspect(|frame| {
             if let Ok(message) = frame {
                 crate::devtools::record_ws_message(crate::devtools::SocketKind::Gateway, crate::devtools::Direction::Incoming, message);
             }
@@ -278,7 +295,7 @@ impl Gateway {
                 let identify = Identify {
                     token: &self.token,
                     properties: ClientIdentity::current().gateway_properties(),
-                    capabilities: CAPABILITY_PRIORITIZED_READY_PAYLOAD,
+                    capabilities: CAPABILITIES,
                 };
                 let identify_payload = json!({ "op": 2, "d": identify });
                 write.send(WsMessage::Text(identify_payload.to_string())).await?;
@@ -357,7 +374,7 @@ impl Gateway {
                                             session.resume_gateway_url = data
                                                 .get("resume_gateway_url")
                                                 .and_then(Value::as_str)
-                                                .map(|u| format!("{u}/?v=10&encoding=json"));
+                                                .map(|u| format!("{u}{GATEWAY_QUERY}"));
                                         }
                                     }
                                     if let Err(e) = self.handle_frame(payload, tx) {
@@ -514,7 +531,14 @@ impl Gateway {
                 | "CHANNEL_INFO"
                 | "VOICE_CHANNEL_START_TIME_UPDATE"
                 | "VOICE_CHANNEL_STATUS_UPDATE"
-                | "RELATIONSHIP_REMOVE"),
+                | "RELATIONSHIP_REMOVE"
+                | "MESSAGE_REACTION_REMOVE_EMOJI"
+                | "CHANNEL_RECIPIENT_ADD"
+                | "CHANNEL_RECIPIENT_REMOVE"
+                | "USER_UPDATE"
+                | "PASSIVE_UPDATE_V1"
+                | "PASSIVE_UPDATE_V2"
+                | "VOICE_CHANNEL_EFFECT_SEND"),
             ) => match parse_entity_dispatch(name, &data) {
                 Some(event) => event,
                 None => {
@@ -526,6 +550,22 @@ impl Gateway {
                 channel_id: data["channel_id"].as_str().unwrap_or_default().to_string(),
                 id: data["id"].as_str().unwrap_or_default().to_string(),
             },
+            Some("MESSAGE_REACTION_ADD_MANY") => {
+                let channel_id = data["channel_id"].as_str().unwrap_or_default();
+                let message_id = data["message_id"].as_str().unwrap_or_default();
+                for reaction in data["reactions"].as_array().into_iter().flatten() {
+                    let Ok(emoji) = serde_json::from_value::<ReactionEmoji>(reaction["emoji"].clone()) else { continue };
+                    for user_id in reaction["users"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                        let _ = tx.send(GatewayEvent::ReactionAdd {
+                            channel_id: channel_id.to_string(),
+                            message_id: message_id.to_string(),
+                            user_id: user_id.to_string(),
+                            emoji: emoji.clone(),
+                        });
+                    }
+                }
+                return Ok(());
+            }
             Some("MESSAGE_REACTION_ADD") | Some("MESSAGE_REACTION_REMOVE") => {
                 let text = |k: &str| data[k].as_str().unwrap_or_default().to_string();
                 let emoji: ReactionEmoji = serde_json::from_value(data["emoji"].clone())?;
@@ -756,6 +796,49 @@ fn parse_entity_dispatch(name: &str, data: &Value) -> Option<GatewayEvent> {
         "USER_GUILD_SETTINGS_UPDATE" => serde_json::from_value(data.clone()).ok().map(|s| GatewayEvent::GuildSettings(vec![s])),
         "RELATIONSHIP_ADD" => serde_json::from_value(data.clone()).ok().map(GatewayEvent::RelationshipAdd),
         "RELATIONSHIP_REMOVE" => Some(GatewayEvent::RelationshipRemove { user_id: text("id")? }),
+        "MESSAGE_REACTION_REMOVE_EMOJI" => Some(GatewayEvent::ReactionRemoveEmoji {
+            channel_id: text("channel_id")?,
+            message_id: text("message_id")?,
+            emoji: serde_json::from_value(data["emoji"].clone()).ok()?,
+        }),
+        "CHANNEL_RECIPIENT_ADD" | "CHANNEL_RECIPIENT_REMOVE" => Some(GatewayEvent::ChannelRecipient {
+            channel_id: text("channel_id")?,
+            user: serde_json::from_value(data["user"].clone()).ok()?,
+            added: name == "CHANNEL_RECIPIENT_ADD",
+        }),
+        "USER_UPDATE" => serde_json::from_value(data.clone()).ok().map(GatewayEvent::UserUpdate),
+        "VOICE_CHANNEL_EFFECT_SEND" => Some(GatewayEvent::SoundboardPlayed {
+            channel_id: text("channel_id")?,
+            user_id: text("user_id")?,
+            sound_id: text("sound_id").or_else(|| data["sound_id"].as_u64().map(|id| id.to_string()))?,
+            volume: data["sound_volume"].as_f64().unwrap_or(1.0).clamp(0.0, 1.0) as f32,
+        }),
+        "PASSIVE_UPDATE_V1" | "PASSIVE_UPDATE_V2" => {
+            let guild_id = guild_id()?;
+            let list = |a: &str, b: &str| data[a].as_array().or_else(|| data[b].as_array()).cloned().unwrap_or_default();
+            let channels = list("updated_channels", "channels")
+                .iter()
+                .filter_map(|c| Some((c["id"].as_str()?.to_string(), c["last_message_id"].as_str()?.to_string())))
+                .collect();
+            let voice_states = list("updated_voice_states", "voice_states")
+                .into_iter()
+                .filter_map(|mut vs| {
+                    vs["guild_id"] = Value::String(guild_id.clone());
+                    serde_json::from_value(vs).ok()
+                })
+                .collect();
+            let removed_voice_users = list("removed_voice_states", "removed_voice_states").iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
+            let members = list("updated_members", "members")
+                .into_iter()
+                .filter_map(|mut m| {
+                    if m["joined_at"].is_null() {
+                        m["joined_at"] = Value::String(String::new());
+                    }
+                    serde_json::from_value(m).ok()
+                })
+                .collect();
+            Some(GatewayEvent::PassiveUpdate { guild_id, channels, voice_states, removed_voice_users, members, complete: name == "PASSIVE_UPDATE_V1" })
+        }
         "CHANNEL_INFO" => Some(GatewayEvent::VoiceChannelInfo {
             guild_id: guild_id()?,
             channels: data["channels"].as_array().into_iter().flatten().filter_map(|channel| {
@@ -972,8 +1055,96 @@ fn deduplicate_presences(presences: &mut Vec<Presence>) {
     presences.retain(|presence| seen.insert(presence.user.id.clone()));
 }
 
+#[derive(Default)]
+struct ZlibStream {
+    inflate: Option<flate2::Decompress>,
+    buf: Vec<u8>,
+}
+
+impl ZlibStream {
+    fn push(&mut self, chunk: &[u8]) -> Result<Option<String>, String> {
+        self.buf.extend_from_slice(chunk);
+        if !self.buf.ends_with(&[0, 0, 0xff, 0xff]) {
+            return Ok(None);
+        }
+        let inflate = self.inflate.get_or_insert_with(|| flate2::Decompress::new(true));
+        let mut out = Vec::with_capacity(self.buf.len() * 8);
+        let mut input = &self.buf[..];
+        loop {
+            let before = inflate.total_in();
+            inflate.decompress_vec(input, &mut out, flate2::FlushDecompress::Sync).map_err(|e| e.to_string())?;
+            input = &input[(inflate.total_in() - before) as usize..];
+            if input.is_empty() && out.len() < out.capacity() {
+                break;
+            }
+            out.reserve(out.capacity().max(64 * 1024));
+        }
+        self.buf.clear();
+        String::from_utf8(out).map(Some).map_err(|e| e.to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn parses_recipient_emoji_and_user_updates() {
+        use super::{parse_entity_dispatch, GatewayEvent};
+        use serde_json::json;
+        let user = json!({ "id": "2", "username": "ann", "discriminator": "0" });
+        match parse_entity_dispatch("CHANNEL_RECIPIENT_REMOVE", &json!({ "channel_id": "c", "user": user })) {
+            Some(GatewayEvent::ChannelRecipient { channel_id, user, added }) => assert_eq!((channel_id.as_str(), user.id.as_str(), added), ("c", "2", false)),
+            other => panic!("{other:?}"),
+        }
+        match parse_entity_dispatch("MESSAGE_REACTION_REMOVE_EMOJI", &json!({ "channel_id": "c", "message_id": "m", "emoji": { "id": null, "name": "👍" } })) {
+            Some(GatewayEvent::ReactionRemoveEmoji { emoji, .. }) => assert_eq!(emoji.name.as_deref(), Some("👍")),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(parse_entity_dispatch("USER_UPDATE", &user), Some(GatewayEvent::UserUpdate(u)) if u.username == "ann"));
+    }
+
+    #[test]
+    fn passive_update_v2_carries_guild_voice_and_unreads() {
+        use super::{parse_entity_dispatch, GatewayEvent};
+        use serde_json::json;
+        let data = json!({
+            "guild_id": "g",
+            "updated_channels": [{ "id": "c", "last_message_id": "9" }],
+            "updated_voice_states": [{ "user_id": "u", "channel_id": "v", "session_id": "s" }],
+            "removed_voice_states": ["gone"],
+            "updated_members": [{ "user": { "id": "u", "username": "ann", "discriminator": "0" }, "roles": [] }],
+        });
+        match parse_entity_dispatch("PASSIVE_UPDATE_V2", &data) {
+            Some(GatewayEvent::PassiveUpdate { guild_id, channels, voice_states, removed_voice_users, members, complete }) => {
+                assert_eq!(guild_id, "g");
+                assert_eq!(channels, [("c".to_string(), "9".to_string())]);
+                assert_eq!(voice_states[0].guild_id.as_deref(), Some("g"));
+                assert_eq!(removed_voice_users, ["gone"]);
+                assert_eq!(members[0].user.id, "u");
+                assert!(!complete);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn zlib_stream_inflates_across_frames_and_messages() {
+        use flate2::{Compress, Compression, FlushCompress};
+        let mut deflate = Compress::new(Compression::default(), true);
+        let mut frame = |text: &str| {
+            let mut out = Vec::with_capacity(text.len() + 64);
+            deflate.compress_vec(text.as_bytes(), &mut out, FlushCompress::Sync).unwrap();
+            out
+        };
+        let big = format!("{{\"op\":0,\"d\":\"{}\"}}", "x".repeat(300_000));
+        let first = frame(&big);
+        let second = frame("{\"op\":11}");
+        let mut zlib = super::ZlibStream::default();
+        let (a, b) = first.split_at(first.len() / 2);
+        assert_eq!(zlib.push(a).unwrap(), None);
+        assert_eq!(zlib.push(b).unwrap().as_deref(), Some(big.as_str()));
+        assert_eq!(zlib.push(&second).unwrap().as_deref(), Some("{\"op\":11}"));
+    }
+
     #[test]
     fn own_sessions_prefer_the_combined_session_and_otherwise_merge() {
         let combined = json!([
@@ -997,10 +1168,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn identify_carries_runtime_properties_and_only_the_prioritized_ready_capability() {
-        let identify = Identify { token: "t", properties: ClientIdentity::current().gateway_properties(), capabilities: CAPABILITY_PRIORITIZED_READY_PAYLOAD };
+    fn identify_carries_runtime_properties_and_call_reaction_passive_capabilities() {
+        let identify = Identify { token: "t", properties: ClientIdentity::current().gateway_properties(), capabilities: CAPABILITIES };
         let d = serde_json::to_value(&identify).unwrap();
-        assert_eq!(d["capabilities"], 32);
+        assert_eq!(d["capabilities"], 4096 | 8192 | 16384);
         assert_eq!(d["properties"]["browser"], "Rustcord");
         assert_eq!(d["properties"]["device"], "Rustcord");
         assert_eq!(d["properties"]["os"], ClientIdentity::current().runtime().os.as_str());

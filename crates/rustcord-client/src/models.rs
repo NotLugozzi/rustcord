@@ -424,6 +424,30 @@ pub struct VoiceState {
     pub member: Option<VoiceStateMember>,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct SoundboardSound {
+    pub sound_id: Snowflake,
+    pub name: String,
+    #[serde(default)]
+    pub guild_id: Option<Snowflake>,
+    #[serde(default = "full_volume")]
+    pub volume: f32,
+    #[serde(default)]
+    pub emoji_id: Option<Snowflake>,
+    #[serde(default)]
+    pub emoji_name: Option<String>,
+    #[serde(default = "available")]
+    pub available: bool,
+}
+
+fn full_volume() -> f32 {
+    1.0
+}
+
+fn available() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct VoiceStateMember {
     pub nick: Option<String>,

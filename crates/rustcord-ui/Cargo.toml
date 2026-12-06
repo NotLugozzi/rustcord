@@ -64,7 +64,8 @@ libc = "0.2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "blocking"] }
 
 [features]
-default = []
+default = ["deepfilter"]
+deepfilter = ["rustcord-client/deepfilter"]
 video = ["dep:ffmpeg-next", "dep:cpal"]
 screenshare = ["rustcord-client/screenshare", "video"]
 

@@ -34,6 +34,69 @@ pub fn slider_gain(slider: f32) -> f32 {
     }
 }
 
+pub static PUSH_TO_TALK_CLOSED: AtomicBool = AtomicBool::new(false);
+pub static ECHO_CANCEL: AtomicBool = AtomicBool::new(true);
+static ECHO_REFERENCE: std::sync::Mutex<std::collections::VecDeque<i16>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+const ECHO_BLOCK: usize = SAMPLE_RATE as usize / 100;
+const ECHO_REFERENCE_LIMIT: usize = ECHO_BLOCK * 20;
+
+fn remember_played(frame: &[i16]) {
+    if !ECHO_CANCEL.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Ok(mut reference) = ECHO_REFERENCE.lock() {
+        reference.extend(frame);
+        let excess = reference.len().saturating_sub(ECHO_REFERENCE_LIMIT);
+        reference.drain(..excess);
+    }
+}
+
+fn cancel_echo(echo: &mut Option<aec3::pipelines::linear::LinearPipeline>, frame: &mut [i16]) {
+    if !ECHO_CANCEL.load(Ordering::Relaxed) {
+        *echo = None;
+        return;
+    }
+    let pipeline = match echo {
+        Some(pipeline) => pipeline,
+        None => {
+            let format = aec3::nodes::audio::AudioFormat::ten_ms(SAMPLE_RATE, 1);
+            match aec3::pipelines::linear::builder(format, format).enable_noise_suppression(false).enable_gain_controller2(false).build() {
+                Ok(pipeline) => echo.insert(pipeline),
+                Err(e) => {
+                    tracing::warn!("echo cancellation unavailable: {e}");
+                    ECHO_CANCEL.store(false, Ordering::Relaxed);
+                    return;
+                }
+            }
+        }
+    };
+    let played: Vec<i16> = match ECHO_REFERENCE.lock() {
+        Ok(mut reference) => {
+            let whole = reference.len() / ECHO_BLOCK * ECHO_BLOCK;
+            reference.drain(..whole).collect()
+        }
+        Err(_) => Vec::new(),
+    };
+    let mut input = [0f32; ECHO_BLOCK];
+    let mut output = [0f32; ECHO_BLOCK];
+    for block in played.chunks_exact(ECHO_BLOCK) {
+        for (dst, &s) in input.iter_mut().zip(block) {
+            *dst = s as f32 / 32768.0;
+        }
+        let _ = pipeline.handle_render_frame(&input);
+    }
+    for block in frame.chunks_exact_mut(ECHO_BLOCK) {
+        for (dst, &s) in input.iter_mut().zip(block.iter()) {
+            *dst = s as f32 / 32768.0;
+        }
+        if let Ok(true) = pipeline.process_capture_frame(&input, &mut output) {
+            for (dst, &s) in block.iter_mut().zip(output.iter()) {
+                *dst = (s * 32768.0).clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct MicProcessing {
     gain_bits: Arc<std::sync::atomic::AtomicU32>,
@@ -56,15 +119,60 @@ impl MicProcessing {
     }
 }
 
-fn process_mic_frame(frame: &mut [i16], processing: &MicProcessing, denoiser: &mut Option<Box<nnnoiseless::DenoiseState<'static>>>) {
+#[derive(Default)]
+struct Denoiser {
+    echo: Option<aec3::pipelines::linear::LinearPipeline>,
+    rnnoise: Option<Box<nnnoiseless::DenoiseState<'static>>>,
+    #[cfg(feature = "deepfilter")]
+    deepfilter: Option<Option<df::tract::DfTract>>,
+}
+
+#[cfg(feature = "deepfilter")]
+fn deep_filter_frame(model: &mut df::tract::DfTract, frame: &mut [i16], gain: f32) -> bool {
+    let hop = model.hop_size;
+    if frame.len() % hop != 0 {
+        return false;
+    }
+    let mut input = ndarray::Array2::<f32>::zeros((1, hop));
+    let mut output = ndarray::Array2::<f32>::zeros((1, hop));
+    for chunk in frame.chunks_exact_mut(hop) {
+        for (dst, &s) in input.iter_mut().zip(chunk.iter()) {
+            *dst = s as f32 / 32768.0;
+        }
+        if model.process(input.view(), output.view_mut()).is_err() {
+            return false;
+        }
+        for (dst, &s) in chunk.iter_mut().zip(output.iter()) {
+            *dst = (s * 32768.0 * gain).clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+        }
+    }
+    true
+}
+
+fn process_mic_frame(frame: &mut [i16], processing: &MicProcessing, denoiser: &mut Denoiser) {
+    cancel_echo(&mut denoiser.echo, frame);
     let gain = processing.gain();
     let denoise = processing.denoise.load(Ordering::Relaxed);
     if !denoise && gain == 1.0 {
         return;
     }
     const RNN_FRAME: usize = nnnoiseless::DenoiseState::FRAME_SIZE;
+    #[cfg(feature = "deepfilter")]
     if denoise {
-        let state = denoiser.get_or_insert_with(nnnoiseless::DenoiseState::new);
+        let model = denoiser.deepfilter.get_or_insert_with(|| {
+            df::tract::DfTract::new(df::tract::DfParams::default(), &df::tract::RuntimeParams::default_with_ch(1))
+                .inspect_err(|e| tracing::warn!("DeepFilterNet unavailable, using RNNoise: {e}"))
+                .ok()
+        });
+        if let Some(model) = model {
+            if deep_filter_frame(model, frame, gain) {
+                return;
+            }
+            denoiser.deepfilter = Some(None);
+        }
+    }
+    if denoise {
+        let state = denoiser.rnnoise.get_or_insert_with(nnnoiseless::DenoiseState::new);
         for chunk in frame.chunks_exact_mut(RNN_FRAME) {
             let mut input = [0f32; RNN_FRAME];
             let mut output = [0f32; RNN_FRAME];
@@ -229,7 +337,7 @@ impl MicCapture {
                 .spawn(move || {
                     raise_thread_priority("microphone", 9);
                     let mut gate = VoiceGate::new();
-                    let mut denoiser: Option<Box<nnnoiseless::DenoiseState<'static>>> = None;
+                    let mut denoiser = Denoiser::default();
                     while !stop.load(Ordering::Relaxed) {
                         let Ok(chunk) = consumer.read_chunk(FRAME_SAMPLES) else {
                             std::thread::park_timeout(std::time::Duration::from_millis(20));
@@ -240,7 +348,7 @@ impl MicCapture {
                         frame.extend_from_slice(head);
                         frame.extend_from_slice(tail);
                         chunk.commit_all();
-                        let frame = if muted.load(Ordering::Relaxed) {
+                        let frame = if muted.load(Ordering::Relaxed) || PUSH_TO_TALK_CLOSED.load(Ordering::Relaxed) {
                             None
                         } else {
                             process_mic_frame(&mut frame, &processing, &mut denoiser);
@@ -431,6 +539,7 @@ fn run_mixer(
             if producer.push_entire_slice(&frame).is_err() {
                 break;
             }
+            remember_played(&frame);
         }
     }
 }
@@ -657,6 +766,71 @@ pub fn run_mic_test(input_device: Option<String>, output_device: Option<String>,
 
 #[cfg(test)]
 mod tests {
+    static MIC_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn echo_cancellation_removes_what_the_speakers_played() {
+        let _lock = MIC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::ECHO_REFERENCE.lock().unwrap().clear();
+        let mut echo = None;
+        let mut seed = 7u32;
+        let mut played_history: Vec<i16> = Vec::new();
+        let delay = super::ECHO_BLOCK * 4;
+        let (mut heard, mut sent) = (0.0f64, 0.0f64);
+        for i in 0..400 {
+            let envelope = ((i as f32 * 0.07).sin().abs() * 0.8 + 0.2) * 6000.0;
+            let played: Vec<i16> = (0..super::FRAME_SAMPLES)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    ((seed >> 16) as i16 as f32 / 32768.0 * envelope) as i16
+                })
+                .collect();
+            super::remember_played(&played);
+            played_history.extend(&played);
+            let start = played_history.len() - super::FRAME_SAMPLES;
+            let mut mic: Vec<i16> = (start..start + super::FRAME_SAMPLES)
+                .map(|n| n.checked_sub(delay).map_or(0, |at| (played_history[at] as f32 * 0.4) as i16))
+                .collect();
+            let before = mic.iter().map(|&s| (s as f64).powi(2)).sum::<f64>();
+            super::cancel_echo(&mut echo, &mut mic);
+            if i >= 300 {
+                heard += before;
+                sent += mic.iter().map(|&s| (s as f64).powi(2)).sum::<f64>();
+            }
+        }
+        assert!(echo.is_some());
+        let erle_db = 10.0 * (heard / sent.max(1.0)).log10();
+        assert!(erle_db > 15.0, "only {erle_db:.1} dB of echo removed");
+    }
+
+    #[cfg(feature = "deepfilter")]
+    #[test]
+    fn deep_filter_takes_out_steady_noise() {
+        let _lock = MIC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let processing = super::MicProcessing::default();
+        processing.denoise.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut denoiser = super::Denoiser::default();
+        let mut seed = 1u32;
+        let rms = |f: &[i16]| (f.iter().map(|&s| (s as f64).powi(2)).sum::<f64>() / f.len() as f64).sqrt();
+        let (mut before, mut after) = (0.0, 0.0);
+        for i in 0..100 {
+            let mut frame: Vec<i16> = (0..super::FRAME_SAMPLES)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    ((seed >> 16) as i16) / 8
+                })
+                .collect();
+            let input = rms(&frame);
+            super::process_mic_frame(&mut frame, &processing, &mut denoiser);
+            if i >= 50 {
+                before += input;
+                after += rms(&frame);
+            }
+        }
+        assert!(matches!(denoiser.deepfilter, Some(Some(_))));
+        assert!(after < before / 4.0, "{after} vs {before}");
+    }
+
     #[test]
     fn volume_sliders_follow_a_perceptual_curve() {
         use super::slider_gain;

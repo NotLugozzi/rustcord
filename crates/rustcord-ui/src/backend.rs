@@ -380,6 +380,9 @@ pub enum SearchScope {
 }
 
 pub enum UiCommand {
+    LoadSoundboard { guild_id: Option<String> },
+    SendSoundboardSound { channel_id: String, sound: rustcord_client::models::SoundboardSound },
+    PlaySoundboardSound { sound_id: String, volume: f32 },
     LoginWithPassword { email: String, password: String },
     LoginWithToken { token: String },
     StartQrLogin,
@@ -542,6 +545,7 @@ pub enum InviteFailure {
 }
 
 pub enum BackendEvent {
+    SoundboardSounds(Vec<rustcord_client::models::SoundboardSound>),
     Instance(crate::instance::Message),
     Luna(Box<crate::luna::LunaSnapshot>),
     MfaRequired { ticket: String },
@@ -1876,6 +1880,41 @@ pub fn spawn(
                         }
                     }
                     let _ = event_tx.send(BackendEvent::VoiceConnecting);
+                }
+                UiCommand::LoadSoundboard { guild_id } => {
+                    if let Some(client) = &rest {
+                        let client = client.clone();
+                        let event_tx = event_tx.clone();
+                        tokio::spawn(async move {
+                            let mut sounds = client.default_soundboard_sounds().await.unwrap_or_else(|e| {
+                                tracing::warn!("default soundboard failed: {e}");
+                                Vec::new()
+                            });
+                            if let Some(guild_id) = guild_id {
+                                match client.guild_soundboard_sounds(&guild_id).await {
+                                    Ok(guild_sounds) => sounds.extend(guild_sounds),
+                                    Err(e) => tracing::warn!("server soundboard failed: {e}"),
+                                }
+                            }
+                            let _ = event_tx.send(BackendEvent::SoundboardSounds(sounds));
+                        });
+                    }
+                }
+                UiCommand::SendSoundboardSound { channel_id, sound } => {
+                    if let Some(client) = &rest {
+                        if let Err(e) = client.send_soundboard_sound(&channel_id, &sound).await {
+                            tracing::warn!("soundboard send failed: {e}");
+                            let _ = event_tx.send(BackendEvent::Error(format!("couldn't play that sound: {e}")));
+                        }
+                    }
+                }
+                UiCommand::PlaySoundboardSound { sound_id, volume } => {
+                    tokio::spawn(async move {
+                        match rustcord_client::cdn::soundboard_clip(&sound_id, volume).await {
+                            Ok(clip) => rustcord_client::sounds::play_clip(clip),
+                            Err(e) => tracing::warn!("soundboard sound {sound_id} failed: {e}"),
+                        }
+                    });
                 }
                 UiCommand::DeclineCall { channel_id } => {
                     if let Some(client) = &rest {

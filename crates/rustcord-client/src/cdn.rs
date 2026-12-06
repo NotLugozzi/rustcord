@@ -2,6 +2,16 @@ use crate::models::{Emoji, Guild, User};
 
 const CDN_BASE: &str = "https://cdn.discordapp.com";
 
+pub fn soundboard_sound_url(sound_id: &str) -> String {
+    format!("{CDN_BASE}/soundboard-sounds/{sound_id}")
+}
+
+pub async fn soundboard_clip(sound_id: &str, volume: f32) -> Result<std::sync::Arc<[f32]>, String> {
+    let response = reqwest::get(soundboard_sound_url(sound_id)).await.and_then(|r| r.error_for_status()).map_err(|e| e.to_string())?;
+    let bytes = response.bytes().await.map_err(|e| e.to_string())?.to_vec();
+    tokio::task::spawn_blocking(move || crate::sounds::decode_clip(bytes, volume)).await.map_err(|e| e.to_string())?
+}
+
 pub fn avatar_url(user: &User, size: u32) -> Option<String> {
     let hash = user.avatar.as_ref()?;
     let ext = if hash.starts_with("a_") { "gif" } else { "png" };

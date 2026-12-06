@@ -5077,12 +5077,10 @@ fn voice_panel_button(ui: &Ui, textures: &TextureCache, id: &str, icon: crate::i
     clicked
 }
 
-fn draw_voice_panel(ui: &Ui, state: &mut AppState, textures: &TextureCache, cmd_tx: &UnboundedSender<UiCommand>, open_call_view: bool) {
+fn draw_voice_panel(ui: &Ui, state: &mut AppState, textures: &mut TextureCache, cmd_tx: &UnboundedSender<UiCommand>, open_call_view: bool) {
     const GREEN: [f32; 4] = [0.26, 0.83, 0.44, 1.0];
     const RED: [f32; 4] = [0.94, 0.33, 0.36, 1.0];
     let Some((guild_id, channel_id)) = state.connected_voice_channel.clone() else { return };
-    #[cfg(not(feature = "screenshare"))]
-    let _ = &channel_id;
     let channel_name = state.connected_voice_channel_name().unwrap_or_else(|| channel_id.clone());
     let location = match state.connected_voice_server_name() {
         Some(server) => format!("{channel_name} / {server}"),
@@ -5104,7 +5102,7 @@ fn draw_voice_panel(ui: &Ui, state: &mut AppState, textures: &TextureCache, cmd_
         state.show_voice_info = !state.show_voice_info;
     }
 
-    let right_buttons = icon * 2.0 + 4.0;
+    let right_buttons = icon * 3.0 + 8.0;
     let text_x = top[0] + icon + 8.0;
     let text_width = (width - icon - 8.0 - right_buttons - 8.0).max(40.0);
     let line = ui.text_line_height();
@@ -5128,6 +5126,26 @@ fn draw_voice_panel(ui: &Ui, state: &mut AppState, textures: &TextureCache, cmd_
     }
 
     ui.set_cursor_pos([top[0] + width - right_buttons, top[1] + (VOICE_PANEL_ROW - icon) / 2.0]);
+    if icon_button_sized(ui, textures, "vc_soundboard", crate::icons::Icon::Music, "Soundboard", None, icon) {
+        let _ = cmd_tx.send(UiCommand::LoadSoundboard { guild_id: guild_id.clone() });
+        ui.open_popup("soundboard_popup");
+    }
+    ui.popup("soundboard_popup", || {
+        if state.soundboard_sounds.is_empty() {
+            ui.text_disabled("Loading sounds...");
+        }
+        for sound in state.soundboard_sounds.iter().filter(|s| s.available) {
+            let emoji = rustcord_client::models::ReactionEmoji { id: sound.emoji_id.clone(), name: sound.emoji_name.clone(), animated: false };
+            let at = ui.cursor_screen_pos();
+            let row = ui.cursor_pos();
+            ui.set_cursor_pos([row[0] + 24.0, row[1]]);
+            if ui.selectable(format!("{}##sb_{}", sound.name, sound.sound_id)) {
+                let _ = cmd_tx.send(UiCommand::SendSoundboardSound { channel_id: channel_id.clone(), sound: sound.clone() });
+            }
+            draw_poll_emoji(ui, textures, cmd_tx, &emoji, [at[0], at[1] - 1.0], 18.0);
+        }
+    });
+    ui.same_line_with_spacing(0.0, 4.0);
     let denoise = state.denoise;
     let denoise_tip = if denoise { "Noise suppression: on" } else { "Noise suppression: off" };
     if icon_button_sized(ui, textures, "vc_rnn", crate::icons::Icon::AudioWaveform, denoise_tip, denoise.then_some(GREEN), icon) {
@@ -7022,10 +7040,13 @@ fn draw_call_participant_tiles(
 }
 
 fn dispatch_keybinds(ui: &Ui, state: &mut AppState, cmd_tx: &UnboundedSender<UiCommand>) {
-    if ui.io().want_text_input {
+    use crate::keybinds::Action;
+    let typing = ui.io().want_text_input;
+    let ptt_closed = state.keybinds.get(Action::PushToTalk).is_some_and(|key| typing || !ui.is_key_down(key));
+    rustcord_client::voice_audio::PUSH_TO_TALK_CLOSED.store(ptt_closed, std::sync::atomic::Ordering::Relaxed);
+    if typing {
         return;
     }
-    use crate::keybinds::Action;
 
     let pressed = |action: Action| state.keybinds.get(action).is_some_and(|key| ui.is_key_pressed(key));
     let (focus, mute, deafen, leave) =
@@ -9984,8 +10005,10 @@ fn draw_settings_voice(ui: &Ui, state: &mut AppState, cmd_tx: &UnboundedSender<U
         state.mic_gain = gain_percent / 100.0;
         changed = true;
     }
-    changed |= ui.checkbox("Noise suppression (RNNoise)", &mut state.denoise);
+    changed |= ui.checkbox("Noise suppression", &mut state.denoise);
+    changed |= ui.checkbox("Echo cancellation", &mut state.echo_cancel);
     if changed {
+        rustcord_client::voice_audio::ECHO_CANCEL.store(state.echo_cancel, std::sync::atomic::Ordering::Relaxed);
         crate::settings::save(&crate::settings::Settings {
             theme_file: current_theme_file(&state.theme),
             input_device: state.selected_input_device.clone(),
