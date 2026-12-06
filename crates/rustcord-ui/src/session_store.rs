@@ -14,6 +14,9 @@ pub fn load_token() -> Result<Option<String>, keyring::Error> {
 
 pub fn save_token(token: &str) -> Result<(), keyring::Error> {
     let entry = Entry::new(SERVICE, USERNAME)?;
+    if entry.get_password().is_ok_and(|saved| saved == token) {
+        return Ok(());
+    }
     entry.set_password(token)
 }
 
